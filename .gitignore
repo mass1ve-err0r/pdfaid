@@ -1,0 +1,8 @@
+.DS_Store
+
+.idea/
+cmake-*/
+tests/
+
+frontend/node_modules/
+frontend/dist/
