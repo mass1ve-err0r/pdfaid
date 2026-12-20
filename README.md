@@ -1,10 +1,15 @@
-# PDFAid
+<div align="center">
+    <img src="assets/icon.png" alt="PDFAid" width="128" />
+    <h1>PDFAid</h1>
+    <p>A lightweight, native desktop utility for inspecting PDFs, including ZUGFeRD and Factur-X e-invoices.</p>
+</div>
 
-<p align="center">
-  <img src="assets/icon.png" alt="PDFAid" width="96">
-</p>
 
-A lightweight, native desktop utility for inspecting PDFs, including ZUGFeRD and Factur-X e-invoices. All document processing takes place locally.
+## Documentation
+
+- [English user guide](docs/PDFAid-User-Guide-EN.pdf)
+- [Deutsches Benutzerhandbuch](docs/PDFAid-Benutzerhandbuch-DE.pdf)
+
 
 ## Features
 
@@ -12,12 +17,6 @@ A lightweight, native desktop utility for inspecting PDFs, including ZUGFeRD and
 - Embedded attachment inspection, preview and extraction
 - PDF metadata and XMP property inspection
 - Support for password-protected PDFs
-
-
-## Documentation
-
-- [English user guide](docs/PDFAid-User-Guide-EN.pdf)
-- [Deutsches Benutzerhandbuch](docs/PDFAid-Benutzerhandbuch-DE.pdf)
 
 
 ## Build
