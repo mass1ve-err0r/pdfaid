@@ -1,0 +1,329 @@
+name: Release PDFAid
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.ref_name == github.event.repository.default_branch && startsWith(github.event.head_commit.message, '[REL]')
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release version
+        id: version
+        shell: bash
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          # GitHub's startsWith() is case-insensitive; enforce the exact prefix.
+          if [[ "$COMMIT_MESSAGE" != '[REL]'* ]]; then
+            exit 0
+          fi
+          version=$(awk '$1 == "VERSION" { print $2; exit }' CMakeLists.txt)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Expected a numeric project VERSION in CMakeLists.txt'
+            exit 1
+          fi
+          tag="v${version}"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "::error::Tag $tag already exists. Increment the project version."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: windows-2025-vs2026
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install cmake==4.4.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install zlib:x64-windows-static libjpeg-turbo:x64-windows-static --classic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static"
+
+          $zlib = Get-ChildItem "$prefix/lib" -File |
+            Where-Object { $_.Name -in @("zs.lib", "libzs.lib", "zlib.lib", "zlibstatic.lib", "z.lib") } |
+            Select-Object -First 1
+
+          $jpeg = Get-ChildItem "$prefix/lib" -File |
+            Where-Object { $_.Name -in @("jpeg.lib", "libjpeg.lib") } |
+            Select-Object -First 1
+
+          if (-not $zlib) {
+            throw "Static zlib library not found"
+          }
+
+          if (-not $jpeg) {
+            throw "Static JPEG library not found"
+          }
+
+          Write-Host "Using zlib: $($zlib.FullName)"
+          Write-Host "Using JPEG: $($jpeg.FullName)"
+
+          cmake -S . -B build -G "Visual Studio 18 2026" -A x64 `
+            "-DZLIB_H_PATH:PATH=$prefix/include" `
+            "-DZLIB_LIB_PATH:FILEPATH=$($zlib.FullName)" `
+            "-DLIBJPEG_H_PATH:PATH=$prefix/include" `
+            "-DLIBJPEG_LIB_PATH:FILEPATH=$($jpeg.FullName)"
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target pdfaid --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Compress-Archive -LiteralPath build/Release/pdfaid.exe `
+            -DestinationPath "release/PDFAid-$env:VERSION-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  linux:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git curl build-essential gcc-14 g++-14 \
+            ninja-build pkg-config python3 python3-venv perl dpkg-dev file \
+            libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libjson-glib-dev \
+            zlib1g-dev libjpeg62-turbo-dev
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install CMake 4.4
+        run: |
+          python3 -m venv /tmp/pdfaid-cmake
+          /tmp/pdfaid-cmake/bin/pip install cmake==4.4.4
+          echo /tmp/pdfaid-cmake/bin >> "$GITHUB_PATH"
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -Dsaucer_backend=WebKitGtk
+          cmake --build build --target pdfaid --parallel 2
+
+      - name: Package Debian application
+        run: |
+          set -euo pipefail
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          ldd build/pdfaid
+          mkdir -p release
+          stage=$(mktemp -d)
+          install -Dm755 build/pdfaid "$stage/usr/bin/pdfaid"
+          install -Dm644 assets/icon.png "$stage/usr/share/pixmaps/pdfaid.png"
+          mkdir -p "$stage/usr/share/applications" "$stage/DEBIAN"
+          cat > "$stage/usr/share/applications/pdfaid.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=PDFAid
+          Comment=Semantic PDF inspection
+          Exec=pdfaid
+          Icon=pdfaid
+          Terminal=false
+          Categories=Office;Development;
+          DESKTOP
+
+          # Obtain actual runtime dependencies (including minimum versions)
+          # from the linked ELF binary and Debian's installed shlibs metadata.
+          binary="$PWD/build/pdfaid"
+          metadata=$(mktemp -d)
+          mkdir -p "$metadata/debian"
+          cat > "$metadata/debian/control" <<CONTROL
+          Source: pdfaid
+          Section: utils
+          Priority: optional
+          Maintainer: PDFAid maintainers
+          Standards-Version: 4.7.0
+
+          Package: pdfaid
+          Architecture: any
+          Description: Semantic PDF inspection
+          CONTROL
+          dependencies=$(cd "$metadata" && dpkg-shlibdeps -O -e"$binary" | sed -n 's/^shlibs:Depends=//p')
+          test -n "$dependencies"
+          cat > "$stage/DEBIAN/control" <<CONTROL
+          Package: pdfaid
+          Version: $VERSION
+          Architecture: $ARCH
+          Maintainer: PDFAid maintainers
+          Section: utils
+          Priority: optional
+          Depends: $dependencies
+          Description: Semantic PDF inspection
+          CONTROL
+          dpkg-deb --root-owner-group --build "$stage" \
+            "release/PDFAid-$VERSION-debian13-$ARCH.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian13-${{ matrix.arch }}
+          path: release/*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install cmake==4.4.4
+          brew install jpeg-turbo pkgconf ninja
+
+      - name: Configure and build
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          jpeg=$(brew --prefix jpeg-turbo)
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DJPEG_LIBRARY="$jpeg/lib/libjpeg.a" \
+            -DJPEG_INCLUDE_DIR="$jpeg/include"
+          cmake --build build --target pdfaid --parallel 2
+
+      - name: Verify native linkage and package app
+        run: |
+          set -euo pipefail
+          executable=build/pdfaid.app/Contents/MacOS/pdfaid
+          lipo -info "$executable"
+          otool -L "$executable"
+          # No dependency on a Homebrew installation or local build directory.
+          if otool -L "$executable" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
+            echo '::error::Unexpected non-system dynamic library dependency'
+            exit 1
+          fi
+          mkdir -p release
+          ditto -c -k --sequesterRsrc --keepParent build/pdfaid.app \
+            "release/PDFAid-$VERSION-macos-$ARCH.app.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [prepare, windows, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release/*.zip release/*.deb)
+          if [[ ${#assets[@]} -ne 5 ]]; then
+            echo '::error::Expected exactly five platform packages'
+            exit 1
+          fi
+          # Create the tag at the exact commit that was built; never retarget an existing tag.
+          gh api --method POST "repos/$GH_REPO/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          gh release create "$TAG" "${assets[@]}" \
+            --verify-tag --title "PDFAid $TAG" --generate-notes
