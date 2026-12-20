@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 4.4)
 
-project(pdfaid VERSION 1.0.0 LANGUAGES C CXX)
+project(pdfaid
+        VERSION 1.0.0
+        LANGUAGES C CXX
+)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
